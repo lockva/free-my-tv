@@ -25,7 +25,7 @@ O Free My TV não precisa de root. O modo de launcher pode ser revertido pelo pr
 
 ## Baixar e instalar
 
-Baixe `FreeMyTV.apk` na [release mais recente](https://github.com/lockva/free-my-tv/releases/latest). A versão personalizada atual é **1.1.4**.
+Baixe `FreeMyTV.apk` na [release mais recente](https://github.com/lockva/free-my-tv/releases/latest). A versão personalizada atual é **1.1.5**.
 
 1. Na TV, habilite as Opções do desenvolvedor e a **Depuração USB**. Anote o IP da TV em Configurações → Rede.
 2. No computador, instale o Android Platform Tools (`adb`) e conecte à TV na mesma rede:
