@@ -1454,7 +1454,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         c.drawLine(cx + arm, cyIcon - arm, cx - arm, cyIcon + arm, border);
         border.setStrokeCap(Paint.Cap.BUTT);
         cleanupText.setColor(tone(0xFF1C1C1E, 0xFFF5F5F7));
-        c.drawText(Ui.tr("Close all apps"), cleanupRect.centerX() + 12 * k,
+        c.drawText(reordering ? Ui.tr("Remove") : Ui.tr("Close all apps"), cleanupRect.centerX() + 12 * k,
                 cleanupRect.centerY() + Ui.halfCap(cleanupText), cleanupText);
     }
 
@@ -2787,7 +2787,8 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
     private void activate() {
         wake();
         if (reordering) {   // TalkBack's click while moving an app: drop it
-            dropReorder();
+            if (zone == Z_CLEANUP) removeMovingAppFromShelf();
+            else dropReorder();
             return;
         }
         if (!sheetOpen && zone == Z_CLEANUP) {
@@ -2958,7 +2959,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
     // MARK: - Moving apps on the shelf
 
     private boolean canReorder() {
-        if (sheetOpen || zone != Z_SHELF || shelfIndex >= shelf.size() || shelf.size() < 2) return false;
+        if (sheetOpen || zone != Z_SHELF || shelfIndex >= shelf.size() || shelf.isEmpty()) return false;
         HomeApps.Item it = shelf.get(shelfIndex);
         return it.kind == HomeApps.APP && it.pkg != null;
     }
@@ -2983,10 +2984,18 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         switch (e.getKeyCode()) {
             case KeyEvent.KEYCODE_DPAD_LEFT:
             case KeyEvent.KEYCODE_DPAD_RIGHT:
-                if (down) shiftReorder(e.getKeyCode() == KeyEvent.KEYCODE_DPAD_LEFT ? -1 : 1);
+                if (down && zone == Z_SHELF) shiftReorder(e.getKeyCode() == KeyEvent.KEYCODE_DPAD_LEFT ? -1 : 1);
                 return true;
             case KeyEvent.KEYCODE_DPAD_UP:
             case KeyEvent.KEYCODE_DPAD_DOWN:
+                if (down && e.getRepeatCount() == 0) {
+                    int nextZone = e.getKeyCode() == KeyEvent.KEYCODE_DPAD_UP ? Z_CLEANUP : Z_SHELF;
+                    if (zone != nextZone) {
+                        zone = nextZone;
+                        retarget(false);
+                        click.move();
+                    }
+                }
                 return true;
             case KeyEvent.KEYCODE_DPAD_CENTER:
             case KeyEvent.KEYCODE_ENTER:
@@ -2994,7 +3003,8 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
                 // The press that lifted the app is still held: its repeats and release do nothing; a new press drops it.
                 if (down && e.getRepeatCount() == 0) {
                     okDown = okHeld = false;
-                    dropReorder();
+                    if (zone == Z_CLEANUP) removeMovingAppFromShelf();
+                    else dropReorder();
                 } else if (!down) {
                     okDown = okHeld = false;
                 }
@@ -3005,6 +3015,10 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
                 } else {
                     if (backDown && !e.isCanceled()) {
                         cancelReorder(false);
+                        if (zone == Z_CLEANUP) {
+                            zone = Z_SHELF;
+                            retarget(false);
+                        }
                         click.move();
                     }
                     backDown = false;
@@ -3071,6 +3085,47 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
             }
             final List<String> save = out;
             handler.post(() -> Prefs.setShelf(save));
+        });
+    }
+
+    /** Removes the currently lifted app when the move mode's button is focused. */
+    private void removeMovingAppFromShelf() {
+        if (!reordering || zone != Z_CLEANUP || shelfIndex < 0 || shelfIndex >= shelf.size()) return;
+        HomeApps.Item removed = shelf.get(shelfIndex);
+        if (removed.kind != HomeApps.APP || removed.pkg == null) return;
+        int removedIndex = shelfIndex;
+        List<String> order = new ArrayList<>();
+        for (HomeApps.Item it : shelf) if (!removed.pkg.equals(it.pkg)) order.add(it.pkg);
+
+        reordering = false;
+        reorderOrigin = null;
+        moveLift.target = 0;
+        liftIndex = -1;
+        wiggle = 0;
+        zone = Z_SHELF;
+        shelfIndex = Math.min(removedIndex, Math.max(0, order.size() - 1));
+        retarget(false);
+        click.open();
+
+        final Context c = getContext().getApplicationContext();
+        LOADER.execute(() -> {
+            List<String> all = new ArrayList<>(HomeApps.shelfPackages(c));
+            all.remove(removed.pkg);
+            List<String> out = new ArrayList<>(all);
+            int next = 0;
+            for (int i = 0; i < out.size() && next < order.size(); i++) {
+                if (order.contains(out.get(i))) out.set(i, order.get(next++));
+            }
+            if (next < order.size()) {
+                out = new ArrayList<>(order);
+                for (String pkg : all) if (!order.contains(pkg)) out.add(pkg);
+            }
+            Prefs.setShelf(out);
+            handler.post(() -> {
+                shelfEdited = true;
+                showToast(Ui.trf("Removed from the shelf: {app}", "app", removed.label));
+                reload();
+            });
         });
     }
 
@@ -3169,7 +3224,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
                             "app", label(shelf, i), "n", i + 1, "total", shelf.size());
                 }
                 return label(shelf, i);
-            case Z_CLEANUP: return Ui.tr("Close all apps");
+            case Z_CLEANUP: return reordering ? Ui.tr("Remove") : Ui.tr("Close all apps");
             case Z_DRAWER: return label(drawerItems, i);
             case WIDGETS: return i == 0 ? weatherText() : "Desempenho. Resolução " + screenResolution + ". "
                     + (liveFps < 0 ? "Medindo FPS" : liveFps + " FPS") + ", máximo " + screenFps + " Hz. CPU "
@@ -3277,7 +3332,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
             click.move();
             return;
         }
-        if (sheetOpen || reordering) return;
+        if (sheetOpen || (reordering && group != Z_CLEANUP)) return;
         switch (group) {
             case Z_DRAWER:
                 if (i >= drawerItems.size()) return;
@@ -3306,7 +3361,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
                 break;
             case Z_CLEANUP:
                 if (shelf.isEmpty()) return;
-                if (drawerOpen) closeDrawer();
+                if (!reordering && drawerOpen) closeDrawer();
                 break;
             default:
                 return;
