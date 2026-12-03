@@ -2990,6 +2990,8 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         liftIndex = shelfIndex;
         reorderAt = SystemClock.uptimeMillis();
         moveLift.target = 1;
+        // The cleanup button changes to “Remove” as soon as move mode starts.
+        platter.invalidate();
         click.open();
         showToast(Ui.tr("← → to move · OK to drop · Back to cancel"));
         retarget(false);    // TalkBack reads "Moving <app>, position i of n"
