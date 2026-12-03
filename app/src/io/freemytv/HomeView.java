@@ -210,6 +210,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
     private int wifiTintLevel = -1, wifiTintActive, wifiTintInactive;
     private final Spring cleanupFocus = new Spring(0.28f, 0.82f, 0);
     private TextPaint cleanupText, connectionText;
+    private final Paint shelfHintPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private String wifiState = "Sem Wi-Fi", bluetoothName = "Desativado";
     private int wifiLevel;
     private ConnectivityManager connectivity;
@@ -1809,6 +1810,24 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
             Symbols.draw(getContext(), c, "chevron_right", platterRect.left + inset, cy, size, ink);
             c.restore();
         }
+        if (drawer.value < 0.05f) drawShelfHint(c);
+    }
+
+    /** A small, theme-aware double chevron invites people to open the drawer below the app shelf. */
+    private void drawShelfHint(Canvas c) {
+        float cx = w / 2f, cy = platterRect.bottom + 24 * k;
+        float halfWidth = 13 * k, halfHeight = 8 * k, rowGap = 12 * k;
+        shelfHintPaint.setStyle(Paint.Style.STROKE);
+        shelfHintPaint.setStrokeCap(Paint.Cap.ROUND);
+        shelfHintPaint.setStrokeWidth(5 * k);
+        shelfHintPaint.setColor(tone(0x99333333, 0xB3FFFFFF));
+        for (int i = 0; i < 2; i++) {
+            float y = cy + i * rowGap;
+            c.drawLine(cx - halfWidth, y - halfHeight, cx, y + halfHeight, shelfHintPaint);
+            c.drawLine(cx, y + halfHeight, cx + halfWidth, y - halfHeight, shelfHintPaint);
+        }
+        shelfHintPaint.setStyle(Paint.Style.FILL);
+        shelfHintPaint.setStrokeCap(Paint.Cap.BUTT);
     }
 
     /**
