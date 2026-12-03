@@ -1527,7 +1527,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         connectionText.setTextAlign(Paint.Align.RIGHT);
         float btW = connectionText.measureText(bluetoothName);
         c.drawText(bluetoothName, right, y + Ui.halfCap(connectionText), connectionText);
-        float x = right - btW - 14 * k;
+        float x = right - btW - 17.25f * k;
         boolean enabled = !bluetoothName.equals(Ui.tr("Off")) && !bluetoothName.equals(Ui.tr("Bluetooth permission needed"));
         drawBluetoothGlyph(c, x, y, enabled ? connectionText.getColor() : tone(0x66808080, 0x66FFFFFF), !enabled);
         x -= 26 * k;
@@ -1619,9 +1619,9 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
     private void drawBluetoothGlyph(Canvas c, float cx, float cy, int color, boolean slash) {
         border.setStyle(Paint.Style.STROKE);
         border.setStrokeCap(Paint.Cap.ROUND);
-        border.setStrokeWidth(2.5f * k);
+        border.setStrokeWidth(4 * k);
         border.setColor(color);
-        float s = 11 * k;
+        float s = 13.5f * k;
         c.drawLine(cx, cy - s, cx, cy + s, border);
         c.drawLine(cx, cy - s, cx + s * .75f, cy - s * .35f, border);
         c.drawLine(cx + s * .75f, cy - s * .35f, cx - s * .75f, cy + s * .35f, border);
@@ -1813,19 +1813,16 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         if (drawer.value < 0.05f) drawShelfHint(c);
     }
 
-    /** A small, theme-aware double chevron invites people to open the drawer below the app shelf. */
+    /** A small, theme-aware chevron invites people to open the drawer below the app shelf. */
     private void drawShelfHint(Canvas c) {
-        float cx = w / 2f, cy = platterRect.bottom + 24 * k;
-        float halfWidth = 13 * k, halfHeight = 8 * k, rowGap = 12 * k;
+        float cx = w / 2f, cy = Math.min(platterRect.bottom + 28 * k, h - 18 * k);
+        float halfWidth = 10 * k, halfHeight = 5 * k;
         shelfHintPaint.setStyle(Paint.Style.STROKE);
         shelfHintPaint.setStrokeCap(Paint.Cap.ROUND);
-        shelfHintPaint.setStrokeWidth(5 * k);
+        shelfHintPaint.setStrokeWidth(4 * k);
         shelfHintPaint.setColor(tone(0x99333333, 0xB3FFFFFF));
-        for (int i = 0; i < 2; i++) {
-            float y = cy + i * rowGap;
-            c.drawLine(cx - halfWidth, y - halfHeight, cx, y + halfHeight, shelfHintPaint);
-            c.drawLine(cx, y + halfHeight, cx + halfWidth, y - halfHeight, shelfHintPaint);
-        }
+        c.drawLine(cx - halfWidth, cy - halfHeight, cx, cy + halfHeight, shelfHintPaint);
+        c.drawLine(cx, cy + halfHeight, cx + halfWidth, cy - halfHeight, shelfHintPaint);
         shelfHintPaint.setStyle(Paint.Style.FILL);
         shelfHintPaint.setStrokeCap(Paint.Cap.BUTT);
     }
