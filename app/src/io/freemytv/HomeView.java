@@ -3,12 +3,21 @@ package io.freemytv;
 import android.accessibilityservice.AccessibilityServiceInfo;
 import android.app.Activity;
 import android.content.Context;
+import android.Manifest;
+import android.bluetooth.BluetoothAdapter;
+import android.bluetooth.BluetoothDevice;
+import android.bluetooth.BluetoothProfile;
+import android.bluetooth.BluetoothManager;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.content.SharedPreferences;
 import android.content.pm.LauncherApps;
 import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
 import android.graphics.BitmapShader;
 import android.graphics.BlurMaskFilter;
+import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
 import android.graphics.LinearGradient;
 import android.graphics.Paint;
@@ -18,6 +27,7 @@ import android.graphics.Shader;
 import android.media.tv.TvInputManager;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.Build;
 import android.os.SystemClock;
 import android.os.UserHandle;
 import android.text.Layout;
@@ -35,8 +45,11 @@ import android.view.accessibility.AccessibilityNodeProvider;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.IOException;
+import java.io.InputStream;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -90,7 +103,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
     /** Blur radii of the shadow and shadowDeep paints (Shadows needs them to draw the same blur on older TVs). */
     private static final float SHADOW_BLUR = 26, DEEP_BLUR = 30;
     private static final int SKY = 0, HERO = 1, STATUS = 2, PLATTER = 3, TILES = 4, DRAWER = 5, SHEET = 6, TOAST = 7;
-    private static final int Z_STATUS = 0, Z_HERO = 1, Z_SHELF = 2, Z_DRAWER = 3;
+    private static final int Z_STATUS = 0, Z_HERO = 1, Z_SHELF = 2, Z_DRAWER = 3, Z_CLEANUP = 6;
     private static final String PREF_SHELF_FOCUS = "shelfFocusPackage";
     private static final ExecutorService LOADER = Executors.newSingleThreadExecutor();
     // Light design (the L_ constants): title, tab bar, three recommendation cards and the shelf.
@@ -189,6 +202,39 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
     private final android.graphics.PorterDuffColorFilter whiteLogo =
             new android.graphics.PorterDuffColorFilter(0xFFFFFFFF, android.graphics.PorterDuff.Mode.SRC_IN);
     private final RectF platterRect = new RectF();
+    private final RectF cleanupRect = new RectF();
+    private final RectF wifiRect = new RectF();
+    private final Paint wifiPaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+    private Bitmap wifiSource, wifiTinted;
+    private int[] wifiSourcePixels, wifiPixelLevels;
+    private int wifiTintLevel = -1, wifiTintActive, wifiTintInactive;
+    private final Spring cleanupFocus = new Spring(0.28f, 0.82f, 0);
+    private TextPaint cleanupText, connectionText;
+    private String wifiState = "Sem Wi-Fi", bluetoothName = "Desativado";
+    private int wifiLevel;
+    private ConnectivityManager connectivity;
+    private BluetoothAdapter bluetooth;
+    private BluetoothProfile a2dp, headset;
+    private boolean bluetoothProfilesRequested;
+    private final Runnable connectionRefresh = new Runnable() {
+        @Override public void run() {
+            if (!running) return;
+            refreshConnectionStatus();
+            handler.postDelayed(this, 5000);
+        }
+    };
+    private final BluetoothProfile.ServiceListener bluetoothProfiles = new BluetoothProfile.ServiceListener() {
+        @Override public void onServiceConnected(int profile, BluetoothProfile proxy) {
+            if (profile == BluetoothProfile.A2DP) a2dp = proxy;
+            if (profile == BluetoothProfile.HEADSET) headset = proxy;
+            refreshConnectionStatus();
+        }
+        @Override public void onServiceDisconnected(int profile) {
+            if (profile == BluetoothProfile.A2DP) a2dp = null;
+            if (profile == BluetoothProfile.HEADSET) headset = null;
+            refreshConnectionStatus();
+        }
+    };
     private int shelfIndex;
     /** The first app the shelf shows: with more apps than fit, it scrolls with the focus. */
     private int shelfFirst;
@@ -233,6 +279,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
     private final RectF weatherCard = new RectF(), homePerformanceCard = new RectF();
     private final Spring drawer = new Spring(0.46f, 0.92f, 0);
     private boolean drawerOpen;
+    private boolean closingApps;
     private int drawerIndex;
 
     // "All Apps" sheet
@@ -395,6 +442,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
     HomeView(Activity a) {
         super(a);
         activity = a;
+        loadWifiIcon();
         try { screenFps = Math.max(1, Math.round(a.getWindowManager().getDefaultDisplay().getRefreshRate())); }
         catch (RuntimeException ignored) { }
         data = HomeData.get(a);
@@ -410,6 +458,9 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         click = new Click(a);
         shelfVisible = HomeApps.shelfVisible(a);
         ui = a.getSharedPreferences("home-ui", Context.MODE_PRIVATE);
+        connectivity = (ConnectivityManager) a.getSystemService(Context.CONNECTIVITY_SERVICE);
+        BluetoothManager bm = (BluetoothManager) a.getSystemService(Context.BLUETOOTH_SERVICE);
+        bluetooth = bm == null ? null : bm.getAdapter();
         tvInputs = (TvInputManager) a.getSystemService(Context.TV_INPUT_SERVICE);
         launcherApps = (LauncherApps) a.getSystemService(Context.LAUNCHER_APPS_SERVICE);
         if (launcherApps != null) launcherApps.registerCallback(packages, handler);
@@ -481,6 +532,8 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         onWallpaper();   // the theme or your photos may have changed in Home Settings
         Photos.importInbox(getContext(), ownReady);   // photos a computer just sent
         if (tvInputs != null) tvInputs.registerCallback(inputCallback, handler);
+        handler.post(connectionRefresh);
+        openBluetoothProfiles();
         handler.postDelayed(tick, 15_000);
         playing.start();
         checkNotices();
@@ -515,6 +568,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         Choreographer.getInstance().removeFrameCallback(this);
         Choreographer.getInstance().removeFrameCallback(fpsSampler);
         handler.removeCallbacks(tick);
+        handler.removeCallbacks(connectionRefresh);
         handler.removeCallbacks(reloadSoon);
         handler.removeCallbacks(bars);
         playing.stop();
@@ -638,7 +692,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         measure(status, Math.round(1160 * kk), Math.round(240 * kk));
         // Sized to what they draw (the glass and its shadow; the grown tiles and their shadows): smaller layers are
         // cheaper for the GPU to composite on every frame of the drawer animation.
-        measure(platter, width, Math.round(320 * kk));
+        measure(platter, width, Math.round(380 * kk));
         measure(tiles, width, Math.round(270 * kk));
         measure(drawerLayer, width, Math.round(600 * kk));
         measure(sheetLayer, width, height);
@@ -656,7 +710,8 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         sky.layout(0, 0, width, height);
         place(heroLayer, 0, 0);
         place(status, width - status.getMeasuredWidth(), 0);
-        place(platter, 0, Math.round(750 * kk));
+        // The cleanup capsule sits just above the glass shelf; keep it inside this layer's clip bounds.
+        place(platter, 0, Math.round(700 * kk));
         place(tiles, 0, Math.round(790 * kk));
         place(drawerLayer, 0, Math.round(470 * kk));
         sheetLayer.layout(0, 0, width, height);
@@ -682,6 +737,9 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         updateClock();
         Symbols.warm(getContext(), "bell", 26 * k);
         Symbols.warm(getContext(), "bedtime", 21 * k);   // the sleep timer's "Off in", at lQuote's size
+        cleanupText = new TextPaint(Ui.text(Ui.semibold, 23 * k, 0xFFF5F5F7));
+        cleanupText.setTextAlign(Paint.Align.CENTER);
+        connectionText = new TextPaint(Ui.text(Ui.medium, 20 * k, 0xF2FFFFFF));
         layoutShelf();
         layoutStatus();
         layoutDrawer();
@@ -784,6 +842,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         long up = SystemClock.uptimeMillis();
 
         boolean tilesMoving = step(tileFocus, dt);
+        boolean cleanupMoving = cleanupFocus.step(dt);
         if (reorderAnim) tilesMoving |= stepReorder(dt, up);
         boolean statusMoving = step(statusFocus, dt);
         boolean heroMoving = heroFocus.step(dt);
@@ -805,6 +864,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         // they rise; the drawer is drawn resting in place; the glass shelf is redrawn once the drawer stops, so the
         // glass shows the background where it ended up.
         if (tilesMoving || tilesDirty) tiles.invalidate();
+        if (cleanupMoving || tilesDirty) platter.invalidate();
         if (statusMoving || statusDirty || bgFading) status.invalidate();
         if (heroMoving || heroDirty || heroFading) heroLayer.invalidate();
         if (drawerItemsMoving || drawerDirty || bgFading) drawerLayer.invalidate();
@@ -824,7 +884,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         }
 
         // Busy: something is moving, or the sheet or the drawer is open.
-        boolean busy = tilesMoving || statusMoving || heroMoving || drawerItemsMoving || gridMoving || drawerMoving
+        boolean busy = tilesMoving || cleanupMoving || statusMoving || heroMoving || drawerItemsMoving || gridMoving || drawerMoving
                 || sheetMoving || toastFading || heroFading || bgFading || nightMoving || sheetOpen || sheet.value > 0.001f
                 || drawerOpen || drawer.value > 0.001f || toast != null || !toasts.isEmpty();
         idle = !busy;
@@ -1370,6 +1430,205 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
             scene.liquid(c, platterRect, radius, tone(0xFFFFFFFF, SMOKE), tone(0.42f, 0.12f), tone(0.03f, 0.08f),
                     tone(30, 34) * k, tone(22, 28) * k, tone(0.65f, 0.95f), 1);
         }
+        drawCloseAllButton(c);
+    }
+
+    private void drawCloseAllButton(Canvas c) {
+        if (shelf.isEmpty()) return;
+        float width = 340 * k, height = 56 * k, cy = platterRect.top - 43 * k;
+        cleanupRect.set(w / 2f - width / 2, cy - height / 2, w / 2f + width / 2, cy + height / 2);
+        float focus = Ui.clamp(cleanupFocus.value), radius = height / 2;
+        fill.setShader(null);
+        fill.setColor(tone(0xCFFFFFFF, 0xCC222226));
+        c.drawRoundRect(cleanupRect, radius, radius, fill);
+        border.setStyle(Paint.Style.STROKE);
+        border.setStrokeWidth((focus > .1f ? 3 : 1.5f) * k);
+        border.setColor(tone(focus > .1f ? 0xFF1C1C1E : 0x66808080, focus > .1f ? 0xFFFFFFFF : 0x66FFFFFF));
+        c.drawRoundRect(cleanupRect, radius, radius, border);
+        border.setStyle(Paint.Style.FILL);
+        float cx = cleanupRect.left + 34 * k, cyIcon = cleanupRect.centerY(), arm = 8 * k;
+        border.setColor(tone(0xFF1C1C1E, 0xFFF5F5F7));
+        border.setStrokeWidth(3 * k);
+        border.setStrokeCap(Paint.Cap.ROUND);
+        c.drawLine(cx - arm, cyIcon - arm, cx + arm, cyIcon + arm, border);
+        c.drawLine(cx + arm, cyIcon - arm, cx - arm, cyIcon + arm, border);
+        border.setStrokeCap(Paint.Cap.BUTT);
+        cleanupText.setColor(tone(0xFF1C1C1E, 0xFFF5F5F7));
+        c.drawText(Ui.tr("Close all apps"), cleanupRect.centerX() + 12 * k,
+                cleanupRect.centerY() + Ui.halfCap(cleanupText), cleanupText);
+    }
+
+    private void refreshConnectionStatus() {
+        openBluetoothProfiles();
+        String state = Ui.tr("No Wi-Fi");
+        int level = 0;
+        try {
+            Network network = connectivity == null ? null : connectivity.getActiveNetwork();
+            NetworkCapabilities caps = network == null ? null : connectivity.getNetworkCapabilities(network);
+            if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+                level = caps.getSignalStrength() < 0 ? 3 : (caps.getSignalStrength() >= -55 ? 3 : caps.getSignalStrength() >= -67 ? 2 : 1);
+                if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL)) state = Ui.tr("Sign in required");
+                else if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) state = Ui.tr("Connected");
+                else if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) state = Ui.tr("Limited connection");
+                else state = Ui.tr("Connected, no internet");
+            }
+        } catch (RuntimeException ignored) { }
+        String bt = Ui.tr("Off");
+        try {
+            if (bluetooth != null && getContext().checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED) {
+                if (!bluetooth.isEnabled()) bt = Ui.tr("Off");
+                else {
+                    String name = connectedBluetoothName();
+                    bt = name == null ? Ui.tr("No connection") : name;
+                }
+            } else if (bluetooth != null) bt = Ui.tr("Bluetooth permission needed");
+        } catch (RuntimeException ignored) { }
+        if (!state.equals(wifiState) || level != wifiLevel || !bt.equals(bluetoothName)) {
+            wifiState = state;
+            wifiLevel = level;
+            bluetoothName = bt;
+            heroLayer.invalidate();
+        }
+    }
+
+    private String connectedBluetoothName() {
+        for (BluetoothProfile proxy : new BluetoothProfile[] {a2dp, headset}) {
+            if (proxy == null) continue;
+            try {
+                List<BluetoothDevice> devices = proxy.getConnectedDevices();
+                if (devices != null && !devices.isEmpty()) {
+                    String name = devices.get(0).getName();
+                    if (name != null && !name.isEmpty()) return name;
+                }
+            } catch (SecurityException ignored) { }
+        }
+        return null;
+    }
+
+    private void openBluetoothProfiles() {
+        if (bluetoothProfilesRequested || bluetooth == null || Build.VERSION.SDK_INT < 31
+                || getContext().checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) return;
+        try {
+            boolean audio = bluetooth.getProfileProxy(getContext(), bluetoothProfiles, BluetoothProfile.A2DP);
+            boolean headsetAudio = bluetooth.getProfileProxy(getContext(), bluetoothProfiles, BluetoothProfile.HEADSET);
+            bluetoothProfilesRequested = audio || headsetAudio;
+        } catch (RuntimeException ignored) { }
+    }
+
+    void refreshDeviceStatus() {
+        openBluetoothProfiles();
+        refreshConnectionStatus();
+    }
+
+    private void drawConnectionStatus(Canvas c) {
+        float right = (CONTENT_R - 6) * k, y = 126 * k;
+        connectionText.setColor(tone(L_INK, WHITE));
+        connectionText.setTextAlign(Paint.Align.RIGHT);
+        float btW = connectionText.measureText(bluetoothName);
+        c.drawText(bluetoothName, right, y + Ui.halfCap(connectionText), connectionText);
+        float x = right - btW - 14 * k;
+        boolean enabled = !bluetoothName.equals(Ui.tr("Off")) && !bluetoothName.equals(Ui.tr("Bluetooth permission needed"));
+        drawBluetoothGlyph(c, x, y, enabled ? connectionText.getColor() : tone(0x66808080, 0x66FFFFFF), !enabled);
+        x -= 26 * k;
+        float statusW = connectionText.measureText(wifiState);
+        connectionText.setTextAlign(Paint.Align.RIGHT);
+        c.drawText(wifiState, x - 8 * k, y + Ui.halfCap(connectionText), connectionText);
+        // The PNG's visible bounds span about 88% of its 40dp destination.
+        // Leave the same ~3dp optical gap as the Bluetooth glyph/text pair.
+        float iconX = x - statusW - 28.5f * k;
+        Bitmap icon = wifiIconFor(wifiLevel, connectionText.getColor(), tone(0x55808080, 0x55FFFFFF));
+        if (icon != null) {
+            float size = 40 * k;
+            wifiRect.set(iconX - size / 2, y - size / 2, iconX + size / 2, y + size / 2);
+            c.drawBitmap(icon, null, wifiRect, wifiPaint);
+        }
+    }
+
+    /** Loads the provided Wi-Fi glyph unchanged and labels its three separate alpha shapes by their area. */
+    private void loadWifiIcon() {
+        try (InputStream in = getContext().getAssets().open("symbols/wifi.png")) {
+            wifiSource = BitmapFactory.decodeStream(in);
+            if (wifiSource == null) return;
+            int width = wifiSource.getWidth(), height = wifiSource.getHeight(), count = width * height;
+            wifiSourcePixels = new int[count];
+            wifiSource.getPixels(wifiSourcePixels, 0, width, 0, 0, width, height);
+            int[] component = new int[count];
+            Arrays.fill(component, -1);
+            int[] queue = new int[count], areas = new int[count];
+            int components = 0;
+            for (int start = 0; start < count; start++) {
+                if ((wifiSourcePixels[start] >>> 24) == 0 || component[start] >= 0) continue;
+                int head = 0, tail = 0;
+                component[start] = components;
+                queue[tail++] = start;
+                while (head < tail) {
+                    int at = queue[head++], px = at % width, py = at / width;
+                    for (int dy = -1; dy <= 1; dy++) for (int dx = -1; dx <= 1; dx++) {
+                        if (dx == 0 && dy == 0) continue;
+                        int nx = px + dx, ny = py + dy;
+                        if (nx < 0 || nx >= width || ny < 0 || ny >= height) continue;
+                        int next = ny * width + nx;
+                        if (component[next] < 0 && (wifiSourcePixels[next] >>> 24) != 0) {
+                            component[next] = components;
+                            queue[tail++] = next;
+                        }
+                    }
+                }
+                areas[components++] = tail;
+            }
+            if (components != 3) {
+                AppLog.w("Wi-Fi image should contain three separate signal shapes; found " + components);
+                return;
+            }
+            int[] componentLevel = new int[components];
+            for (int i = 0; i < components; i++) {
+                int level = 1;
+                for (int j = 0; j < components; j++) if (areas[j] < areas[i]) level++;
+                componentLevel[i] = level;     // center wedge, middle arc, outer arc
+            }
+            wifiPixelLevels = new int[count];
+            for (int i = 0; i < count; i++) if (component[i] >= 0) wifiPixelLevels[i] = componentLevel[component[i]];
+        } catch (IOException | RuntimeException e) {
+            AppLog.w("couldn't load the Wi-Fi icon: " + e.getMessage());
+        }
+    }
+
+    /** Tints each original alpha shape as active or dim; the PNG's silhouette and antialiasing stay intact. */
+    private Bitmap wifiIconFor(int level, int active, int inactive) {
+        if (wifiSource == null || wifiSourcePixels == null || wifiPixelLevels == null) return null;
+        if (wifiTinted != null && wifiTintLevel == level && wifiTintActive == active && wifiTintInactive == inactive) return wifiTinted;
+        int width = wifiSource.getWidth(), height = wifiSource.getHeight();
+        int[] pixels = new int[wifiSourcePixels.length];
+        for (int i = 0; i < pixels.length; i++) {
+            int sourceAlpha = wifiSourcePixels[i] >>> 24;
+            if (sourceAlpha == 0) continue;
+            int tint = wifiPixelLevels[i] <= level ? active : inactive;
+            int alpha = (sourceAlpha * (tint >>> 24) + 127) / 255;
+            pixels[i] = (alpha << 24) | (tint & 0x00FFFFFF);
+        }
+        if (wifiTinted != null) wifiTinted.recycle();
+        wifiTinted = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+        wifiTinted.setPixels(pixels, 0, width, 0, 0, width, height);
+        wifiTintLevel = level;
+        wifiTintActive = active;
+        wifiTintInactive = inactive;
+        return wifiTinted;
+    }
+
+    private void drawBluetoothGlyph(Canvas c, float cx, float cy, int color, boolean slash) {
+        border.setStyle(Paint.Style.STROKE);
+        border.setStrokeCap(Paint.Cap.ROUND);
+        border.setStrokeWidth(2.5f * k);
+        border.setColor(color);
+        float s = 11 * k;
+        c.drawLine(cx, cy - s, cx, cy + s, border);
+        c.drawLine(cx, cy - s, cx + s * .75f, cy - s * .35f, border);
+        c.drawLine(cx + s * .75f, cy - s * .35f, cx - s * .75f, cy + s * .35f, border);
+        c.drawLine(cx - s * .75f, cy - s * .35f, cx + s * .75f, cy + s * .35f, border);
+        c.drawLine(cx + s * .75f, cy + s * .35f, cx, cy + s, border);
+        if (slash) c.drawLine(cx - s, cy + s, cx + s, cy - s, border);
+        border.setStyle(Paint.Style.FILL);
+        border.setStrokeCap(Paint.Cap.BUTT);
     }
 
     /** The quotes row's text and sizes, for one set of coins, prices and text size. */
@@ -2033,6 +2292,9 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
             }
         }
         boolean statusChanged = aim(statusFocus, !sheetOpen && zone == Z_STATUS ? statusIndex : -1, snap);
+        boolean cleanupChanged = cleanupFocus.target != (!sheetOpen && zone == Z_CLEANUP ? 1 : 0);
+        cleanupFocus.target = !sheetOpen && zone == Z_CLEANUP ? 1 : 0;
+        if (snap) cleanupFocus.snap(cleanupFocus.target);
         boolean drawerChanged = aim(drawerFocus, !sheetOpen && zone == Z_DRAWER ? drawerIndex : -1, snap);
         boolean heroChanged = heroFocus.target != (!sheetOpen && zone == Z_HERO ? 1 : 0);
         heroFocus.target = !sheetOpen && zone == Z_HERO ? 1 : 0;
@@ -2042,6 +2304,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         statusChanged |= topChanged;
         tilesDirty |= snap || tilesChanged;
         statusDirty |= snap || statusChanged;
+        if (cleanupChanged || snap) platter.invalidate();
         heroDirty |= snap || heroChanged;
         drawerDirty |= snap || drawerChanged;
         spoken.focusMoved();
@@ -2406,6 +2669,10 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         }
         if (moveLight(dx, dy)) return;
         switch (zone) {
+            case Z_CLEANUP:
+                if (dy > 0) zone = Z_SHELF;
+                else return;
+                break;
             case Z_SHELF:
                 if (dx != 0) {
                     int next = Math.max(0, Math.min(shelf.size() - 1, shelfIndex + dx));
@@ -2523,6 +2790,11 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
             dropReorder();
             return;
         }
+        if (!sheetOpen && zone == Z_CLEANUP) {
+            click.open();
+            closeBackgroundApps();
+            return;
+        }
         HomeApps.Item it;
         RectF r;
         if (!sheetOpen && zone == WIDGETS) return;   // a widget is only read
@@ -2588,6 +2860,31 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         if (index < 0) return;
         shelfIndex = index;
         ui.edit().putString(PREF_SHELF_FOCUS, pkg).apply();
+    }
+
+    private void closeBackgroundApps() {
+        if (closingApps) return;
+        closingApps = true;
+        showToast(Ui.tr("Closing apps…"));
+        Thread worker = new Thread(() -> {
+            int closed = -1;
+            String error = null;
+            try (Adb adb = Adb.connect(activity, 120_000, () -> handler.post(() ->
+                    showToast(Ui.tr("Accept “Allow USB debugging?” on the TV (tick “Always allow”)."))))) {
+                closed = HomeMode.closeBackgroundApps(adb);
+            } catch (IOException | RuntimeException e) {
+                error = e.getMessage();
+            }
+            final int result = closed;
+            final String failure = error;
+            handler.post(() -> {
+                closingApps = false;
+                if (failure != null) showToast(failure);
+                else showToast(Ui.trf("Apps closed: {n}", "n", result));
+            });
+        }, "FreeMyTV-close-apps");
+        worker.setDaemon(true);
+        worker.start();
     }
 
     private static int shelfIndex(String pkg, List<HomeApps.Item> apps) {
@@ -2850,6 +3147,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         for (int i = picksOn() ? 0 : 3; i < 3 + lightButtons.size(); i++) out.add(a11yId(Z_TOP, i));
         for (int i = 0; i < Math.min(3, cards.size()); i++) out.add(a11yId(Z_CARDS, i));
         for (int i = shelfFirst; i < Math.min(shelf.size(), shelfFirst + shelfVisible); i++) out.add(a11yId(Z_SHELF, i));
+        if (!shelf.isEmpty()) out.add(a11yId(Z_CLEANUP, 0));
         for (int i = 0; i < drawerItems.size(); i++) out.add(a11yId(Z_DRAWER, i));
         if (drawerOpen && Prefs.weather()) out.add(a11yId(WIDGETS, 0));
         if (drawerOpen) out.add(a11yId(WIDGETS, 1));
@@ -2871,6 +3169,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
                             "app", label(shelf, i), "n", i + 1, "total", shelf.size());
                 }
                 return label(shelf, i);
+            case Z_CLEANUP: return Ui.tr("Close all apps");
             case Z_DRAWER: return label(drawerItems, i);
             case WIDGETS: return i == 0 ? weatherText() : "Desempenho. Resolução " + screenResolution + ". "
                     + (liveFps < 0 ? "Medindo FPS" : liveFps + " FPS") + ", máximo " + screenFps + " Hz. CPU "
@@ -2911,6 +3210,10 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
                 a11yRect.set(tileRects[i]);
                 dy = tiles.getTranslationY();
                 break;
+            case Z_CLEANUP:
+                a11yRect.set(cleanupRect);
+                dy = 0;
+                break;
             case Z_DRAWER:
                 if (i >= drawerRects.length) return false;
                 a11yRect.set(drawerRects[i]);
@@ -2939,6 +3242,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
             case Z_TOP: return a11yId(Z_TOP, topIndex);
             case Z_CARDS: return cardIndex < cards.size() ? a11yId(Z_CARDS, cardIndex) : -1;
             case Z_SHELF: return shelf.isEmpty() ? -1 : a11yId(Z_SHELF, shelfIndex);
+            case Z_CLEANUP: return a11yId(Z_CLEANUP, 0);
             case Z_DRAWER: return drawerItems.isEmpty() ? -1 : a11yId(Z_DRAWER, drawerIndex);
             case WIDGETS: return a11yId(WIDGETS, widgetIndex);
             default: return -1;
@@ -2999,6 +3303,10 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
                 if (i >= shelf.size()) return;
                 if (drawerOpen) closeDrawer();
                 shelfIndex = i;
+                break;
+            case Z_CLEANUP:
+                if (shelf.isEmpty()) return;
+                if (drawerOpen) closeDrawer();
                 break;
             default:
                 return;
@@ -3182,6 +3490,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
 
     private void drawLightTop(Canvas c) {
         applyTone();
+        drawConnectionStatus(c);
         if (!picksOn()) {
             drawClock(c);
             drawHomePerformance(c);
@@ -3225,6 +3534,17 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
 
     private void drawHomePerformance(Canvas c) {
         drawPerformanceCard(c, homePerformanceCard);
+    }
+
+    /** Uses Android's configured device name, falling back to hardware model identifiers. */
+    private String deviceDisplayName() {
+        String name = android.provider.Settings.Global.getString(
+                getContext().getContentResolver(), android.provider.Settings.Global.DEVICE_NAME);
+        if (name != null && !name.trim().isEmpty()) return name.trim();
+        name = Build.MODEL;
+        if (name != null && !name.trim().isEmpty()) return name.trim();
+        name = Build.DEVICE;
+        return name == null || name.trim().isEmpty() ? "Android TV" : name.trim();
     }
 
     private boolean picksOn() {
@@ -3285,7 +3605,10 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         performanceValue.setColor(drawerInk(0.95f));
         c.drawText(Ui.tr("Performance"), r.left + pad, top, performanceTitle);
         cardDimRight.setColor(tone(L_FAINT, 0x99FFFFFF));
-        c.drawText("MiTV-AYFR0", r.right - pad, top, cardDimRight);
+        float deviceNameWidth = Math.max(0, r.right - pad - dividerX - 24 * k);
+        String deviceName = TextUtils.ellipsize(deviceDisplayName(), new TextPaint(cardDimRight),
+                deviceNameWidth, TextUtils.TruncateAt.END).toString();
+        c.drawText(deviceName, r.right - pad, top, cardDimRight);
         c.drawText(Ui.trf("Resolution: {value}", "value", screenResolution), r.left + pad, top + 28 * k, performanceMeta);
         float leftX = r.left + pad, numberBase = r.top + 177 * k;
         String fps = liveFps < 0 ? "--" : String.valueOf(liveFps);
@@ -3490,7 +3813,9 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
             case Z_SHELF:
                 // Up from an empty shelf too: move()'s older zones (the hero, the corner capsule) aren't drawn any more.
                 if (dy >= 0) return false;
-                if (cards.isEmpty()) {
+                if (!shelf.isEmpty()) {
+                    zone = Z_CLEANUP;
+                } else if (cards.isEmpty()) {
                     if (!picksOn() && lightButtons.isEmpty()) return true;   // no tabs and no buttons above
                     zone = Z_TOP;
                     topIndex = picksOn() ? tab : 3;

@@ -183,6 +183,8 @@ final class HomeMode {
     private static final Pattern CORE = Pattern.compile("android|com\\.android\\.(systemui|shell|phone|settings|tv\\.settings)"
             + "|com\\.(google\\.)?android\\.(permissioncontroller|packageinstaller|ext\\.services|ext\\.shared|modulemetadata)"
             + "|com\\.google\\.android\\.overlay\\.modules.*|com\\.android\\.providers\\..*");
+    private static final Pattern RUNNING_PROCESS = Pattern.compile("ProcessRecord\\{[^\\s}]+\\s+\\d+:([^/}\\s]+)");
+    private static final Pattern RECENT_PACKAGE = Pattern.compile("\\bA=\\d+:([A-Za-z0-9_.]+)");
     /** Factory and service menus, on any brand ("com.tcl.factory.view", "com.cvte.tv.fac.aging", "mediatek.factorymenu.ui"). */
     private static final Pattern FACTORY = Pattern.compile("(.*\\.)?(factory|factorymenu|facmenu|fac|hkcfac|testpq)(\\..*)?");
 
@@ -190,6 +192,53 @@ final class HomeMode {
     private static boolean mayTurnOff(String pkg) {
         return !PROTECTED.contains(pkg) && !pkg.startsWith("com.amazon.")
                 && !CORE.matcher(pkg).matches() && !FACTORY.matcher(pkg).matches();
+    }
+
+    /** Stops user apps in recent tasks, active user processes, and updated system apps such as Netflix when recent. */
+    static int closeBackgroundApps(Adb adb) throws IOException {
+        Set<String> userApps = new HashSet<>();
+        for (String line : adb.shell("pm list packages -3").split("\\n")) {
+            line = line.trim();
+            if (line.startsWith("package:")) userApps.add(line.substring(8));
+        }
+
+        Set<String> recent = new HashSet<>();
+        Matcher task = RECENT_PACKAGE.matcher(adb.shell("dumpsys activity recents"));
+        while (task.find()) recent.add(task.group(1));
+
+        Set<String> active = new HashSet<>();
+        Matcher process = RUNNING_PROCESS.matcher(adb.shell("dumpsys activity processes"));
+        while (process.find()) {
+            String name = process.group(1);
+            int colon = name.indexOf(':');
+            String pkg = colon < 0 ? name : name.substring(0, colon);
+            if (pkg.matches("[A-Za-z0-9_]+(?:\\.[A-Za-z0-9_]+)+")) active.add(pkg);
+        }
+
+        Set<String> targets = new HashSet<>();
+        // Recent tasks are apps the user actually opened. Include them even if Android already reclaimed the process,
+        // so the last app they left is included in "Close all apps" too.
+        for (String pkg : recent) {
+            if (userApps.contains(pkg) && !PKG.equals(pkg) && mayTurnOff(pkg)) targets.add(pkg);
+        }
+        for (String pkg : active) {
+            if (PKG.equals(pkg) || !mayTurnOff(pkg)) continue;
+            if (userApps.contains(pkg)) {
+                targets.add(pkg);
+            } else if (recent.contains(pkg)
+                    && adb.shell("dumpsys package " + pkg + " | grep -F UPDATED_SYSTEM_APP").contains("UPDATED_SYSTEM_APP")) {
+                // The TV ships Netflix as a system app but updates it in /data/app. Close it only when it has a
+                // recent user task, and let mayTurnOff above protect Google services and TV-critical packages.
+                targets.add(pkg);
+            }
+        }
+
+        int closed = 0;
+        for (String pkg : sorted(targets)) {
+            adb.shell("am force-stop --user 0 " + pkg);
+            closed++;
+        }
+        return closed;
     }
 
     /**
